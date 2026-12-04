@@ -49,13 +49,11 @@ export default function MapWorkspacePage() {
     [ndviList, selectedFieldId]
   );
 
+  const firstFieldJobId = fieldNdviRuns[0]?.job_id || null;
+
   useEffect(() => {
-    if (fieldNdviRuns.length > 0) {
-      setSelectedJobId(fieldNdviRuns[0].job_id);
-    } else {
-      setSelectedJobId(null);
-    }
-  }, [selectedFieldId, fieldNdviRuns.length]);
+    setSelectedJobId(firstFieldJobId);
+  }, [selectedFieldId, firstFieldJobId]);
 
   const activeNdvi = useMemo(
     () => fieldNdviRuns.find((n) => n.job_id === selectedJobId) || fieldNdviRuns[0] || null,

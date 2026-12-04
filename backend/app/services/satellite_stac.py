@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -29,6 +31,95 @@ ALLOWED_SATELLITE_HOSTS = {
     "sentinel-cogs.s3.us-west-2.amazonaws.com",
     "roda.sentinel-hub.com",
 }
+
+
+class _SentinelHubTokenCache:
+    """Thread-safe in-memory OAuth2 bearer token cache with expiry tracking."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._access_token: str | None = None
+        self._expires_at: float = 0.0
+
+    def get(self, margin_sec: float = 60.0) -> str | None:
+        with self._lock:
+            if self._access_token and time.monotonic() < (self._expires_at - margin_sec):
+                return self._access_token
+            return None
+
+    def set(self, token: str, expires_in_sec: int) -> None:
+        with self._lock:
+            self._access_token = token
+            self._expires_at = time.monotonic() + max(int(expires_in_sec), 30)
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._access_token = None
+            self._expires_at = 0.0
+
+
+_token_cache = _SentinelHubTokenCache()
+
+
+def _resolve_sentinel_hub_credentials(settings: Any) -> tuple[str, str] | None:
+    """Return configured Sentinel Hub or CDSE OAuth client credentials if non-empty."""
+    sh_id = str(getattr(settings, "sentinel_hub_client_id", "") or "").strip()
+    sh_secret = str(getattr(settings, "sentinel_hub_client_secret", "") or "").strip()
+    if sh_id and sh_secret:
+        return sh_id, sh_secret
+    cdse_id = str(getattr(settings, "cdse_client_id", "") or "").strip()
+    cdse_secret = str(getattr(settings, "cdse_client_secret", "") or "").strip()
+    if cdse_id and cdse_secret:
+        return cdse_id, cdse_secret
+    return None
+
+
+def _get_sentinel_hub_access_token(client: httpx.Client, force_refresh: bool = False) -> str:
+    """Fetch or reuse Sentinel Hub / CDSE OAuth2 client-credentials token without exposing secrets."""
+    settings = get_settings()
+    creds = _resolve_sentinel_hub_credentials(settings)
+    if creds is None:
+        raise RuntimeError(
+            "Sentinel Hub / CDSE OAuth credentials are not configured (set SENTINEL_HUB_CLIENT_ID and SENTINEL_HUB_CLIENT_SECRET)."
+        )
+
+    if not force_refresh:
+        cached = _token_cache.get()
+        if cached:
+            return cached
+
+    token_url = settings.cdse_token_url
+    _validate_safe_satellite_url(token_url)
+    client_id, client_secret = creds
+
+    try:
+        tok_resp = client.post(
+            token_url,
+            data={
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+        )
+        tok_resp.raise_for_status()
+        tok_data = tok_resp.json()
+    except httpx.HTTPStatusError as exc:
+        _token_cache.invalidate()
+        raise RuntimeError(
+            f"Sentinel Hub / CDSE OAuth authentication failed (HTTP {exc.response.status_code})."
+        ) from exc
+    except Exception as exc:
+        _token_cache.invalidate()
+        raise RuntimeError("Sentinel Hub / CDSE OAuth token request failed.") from exc
+
+    access_token = str(tok_data.get("access_token") or "").strip()
+    if not access_token:
+        _token_cache.invalidate()
+        raise RuntimeError("Sentinel Hub / CDSE OAuth response omitted access_token.")
+
+    expires_in = int(tok_data.get("expires_in") or 300)
+    _token_cache.set(access_token, expires_in)
+    return access_token
 
 
 @dataclass
@@ -122,7 +213,7 @@ def search_sentinel2_scenes(
                 # Copernicus STAC often returns s3:// eodata hrefs unless COG/HTTP assets exist;
                 # if no HTTPS red+nir assets exist on CDSE without Sentinel Hub credentials, fall back to Earth Search
                 if provider == "copernicus_stac" and not ("red" in assets and "nir" in assets):
-                    if not (settings.sentinel_hub_client_id and settings.sentinel_hub_client_secret):
+                    if _resolve_sentinel_hub_credentials(settings) is None:
                         continue
                 candidates.append(
                     STACSceneCandidate(
@@ -201,64 +292,61 @@ def _fetch_sentinel_hub_process_geotiff(
 ) -> tuple[RasterMetadata, dict[str, int], str]:
     """Retrieve aligned B02, B03, B04, B08 + SCL from Sentinel Hub Process API using OAuth2."""
     settings = get_settings()
-    token_url = settings.cdse_token_url
     process_url = f"{settings.sentinel_hub_base_url.rstrip('/')}/api/v1/process"
-    _validate_safe_satellite_url(token_url)
     _validate_safe_satellite_url(process_url)
 
-    with httpx.Client(timeout=float(settings.auto_acquisition_timeout_sec)) as client:
-        tok_resp = client.post(
-            token_url,
-            data={
-                "grant_type": "client_credentials",
-                "client_id": settings.sentinel_hub_client_id,
-                "client_secret": settings.sentinel_hub_client_secret,
-            },
-        )
-        tok_resp.raise_for_status()
-        access_token = tok_resp.json()["access_token"]
+    evalscript = """
+    //VERSION=3
+    function setup() {
+      return {
+        input: [{ bands: ["B02", "B03", "B04", "B08", "SCL"], units: "DN" }],
+        output: { id: "default", bands: 5, sampleType: "FLOAT32" }
+      };
+    }
+    function evaluatePixel(s) {
+      return [s.B02, s.B03, s.B04, s.B08, s.SCL];
+    }
+    """
+    geom = shape(field_boundary_geojson)
+    minx, miny, maxx, maxy = geom.bounds
+    req_body = {
+        "input": {
+            "bounds": {"bbox": [minx, miny, maxx, maxy], "properties": {"crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84"}},
+            "data": [
+                {
+                    "type": "sentinel-2-l2a",
+                    "dataFilter": {
+                        "timeRange": {
+                            "from": f"{acquisition_date}T00:00:00Z",
+                            "to": f"{acquisition_date}T23:59:59Z",
+                        }
+                    },
+                }
+            ],
+        },
+        "output": {
+            "resx": 0.0001,
+            "resy": 0.0001,
+            "responses": [{"identifier": "default", "format": {"type": "image/tiff"}}],
+        },
+        "evalscript": evalscript,
+    }
 
-        evalscript = """
-        //VERSION=3
-        function setup() {
-          return {
-            input: [{ bands: ["B02", "B03", "B04", "B08", "SCL"], units: "DN" }],
-            output: { id: "default", bands: 5, sampleType: "FLOAT32" }
-          };
-        }
-        function evaluatePixel(s) {
-          return [s.B02, s.B03, s.B04, s.B08, s.SCL];
-        }
-        """
-        geom = shape(field_boundary_geojson)
-        minx, miny, maxx, maxy = geom.bounds
-        req_body = {
-            "input": {
-                "bounds": {"bbox": [minx, miny, maxx, maxy], "properties": {"crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84"}},
-                "data": [
-                    {
-                        "type": "sentinel-2-l2a",
-                        "dataFilter": {
-                            "timeRange": {
-                                "from": f"{acquisition_date}T00:00:00Z",
-                                "to": f"{acquisition_date}T23:59:59Z",
-                            }
-                        },
-                    }
-                ],
-            },
-            "output": {
-                "resx": 0.0001,
-                "resy": 0.0001,
-                "responses": [{"identifier": "default", "format": {"type": "image/tiff"}}],
-            },
-            "evalscript": evalscript,
-        }
+    with httpx.Client(timeout=float(settings.auto_acquisition_timeout_sec)) as client:
+        access_token = _get_sentinel_hub_access_token(client)
         proc_resp = client.post(
             process_url,
             headers={"Authorization": f"Bearer {access_token}", "Accept": "image/tiff"},
             json=req_body,
         )
+        if proc_resp.status_code == 401:
+            _token_cache.invalidate()
+            access_token = _get_sentinel_hub_access_token(client, force_refresh=True)
+            proc_resp = client.post(
+                process_url,
+                headers={"Authorization": f"Bearer {access_token}", "Accept": "image/tiff"},
+                json=req_body,
+            )
         proc_resp.raise_for_status()
 
     raw_5band = out_stack_path.with_name("_sh_5band.tif")
@@ -297,7 +385,7 @@ def retrieve_sentinel2_scene_for_field(
     out_stack = work_dir / "sentinel2_stack.tif"
     out_scl = work_dir / "sentinel2_scl.tif"
 
-    if not ("red" in assets and "nir" in assets) and settings.sentinel_hub_client_id and settings.sentinel_hub_client_secret:
+    if not ("red" in assets and "nir" in assets) and _resolve_sentinel_hub_credentials(settings) is not None:
         meta, band_map, notes = _fetch_sentinel_hub_process_geotiff(
             field_boundary_geojson=field_boundary_geojson,
             acquisition_date=acquisition_date,

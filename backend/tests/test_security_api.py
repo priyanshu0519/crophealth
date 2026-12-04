@@ -426,3 +426,164 @@ def test_location_detect_isolation_and_matching(live_server_url: str):
         assert b_res.status_code == 200
         assert b_res.json()["nearest_field"] is None
         assert b_res.json()["containing_fields"] == []
+
+
+def test_three_band_validation_and_configurable_ndvi(live_server_url: str):
+    with httpx.Client(base_url=live_server_url, timeout=15.0) as client:
+        _, headers = _register_and_login(client, "bands3@example.com", "StrongPass#123", "Band Analyst")
+        farm_res = client.post(
+            "/api/farms",
+            headers={"X-CSRF-Token": headers["X-CSRF-Token"]},
+            json={"name": "Three-Band Test Farm", "region": "Nashik", "country": "India"},
+        )
+        assert farm_res.status_code == 201
+        farm_id = farm_res.json()["id"]
+
+        field_res = client.post(
+            "/api/fields",
+            headers={"X-CSRF-Token": headers["X-CSRF-Token"]},
+            json={
+                "farm_id": farm_id,
+                "name": "3-Band Test Plot",
+                "crop_type": "Grapes",
+                "boundary": {
+                    "type": "Polygon",
+                    "coordinates": [[[73.80, 20.015], [73.805, 20.015], [73.805, 20.020], [73.80, 20.020], [73.80, 20.015]]],
+                },
+            },
+        )
+        assert field_res.status_code == 201
+        field_id = field_res.json()["id"]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tif3_path = Path(tmpdir) / "rgb_or_cir_3band.tif"
+            # Build 3-band raster where Band 1=600, Band 2=900, Band 3=2400
+            arr = np.zeros((3, 32, 32), dtype=np.float32)
+            arr[0, :, :] = 600.0
+            arr[1, :, :] = 900.0
+            arr[2, :, :] = 2400.0
+            meta = RasterMetadata(
+                width=32,
+                height=32,
+                band_count=3,
+                dtype="float32",
+                crs_epsg=4326,
+                crs_proj4="EPSG:4326",
+                nodata=-9999.0,
+                pixel_scale_x=0.0001,
+                pixel_scale_y=0.0001,
+                origin_x=73.80,
+                origin_y=20.02,
+                bounds=(73.80, 20.0168, 73.8032, 20.02),
+                bounds_wgs84=[73.80, 20.0168, 73.8032, 20.02],
+                bounds_geojson={},
+                backend_used="test",
+            )
+            write_geotiff(tif3_path, arr, meta, nodata=-9999.0)
+
+            # 1. Uploading 3-band raster without forcing NIR=4 succeeds cleanly
+            with tif3_path.open("rb") as fh:
+                up_res = client.post(
+                    "/api/satellite-images/upload",
+                    headers={"X-CSRF-Token": headers["X-CSRF-Token"]},
+                    files={"file": ("rgb_3band.tif", fh, "image/tiff")},
+                    data={"field_id": field_id, "acquisition_date": "2026-04-01", "auto_process": "false"},
+                )
+            assert up_res.status_code == 201, up_res.text
+            img3 = up_res.json()
+            assert img3["band_count"] == 3
+            assert "nir" not in img3["band_mapping_json"]
+
+            # 2. Requesting Red=3, NIR=4 on 3-band raster fails immediately with HTTP 400 and clear guidance
+            bad_job = client.post(
+                "/api/processing-jobs",
+                headers={"X-CSRF-Token": headers["X-CSRF-Token"]},
+                json={"satellite_image_id": img3["id"], "red_band": 3, "nir_band": 4},
+            )
+            assert bad_job.status_code == 400
+            assert "Invalid band selection (Red=3, NIR=4) for raster" in bad_job.json()["detail"]
+
+            # 3. Running without NIR computes RGB exploratory segmentation & reports honest NDVI unavailability
+            rgb_job = client.post(
+                "/api/processing-jobs",
+                headers={"X-CSRF-Token": headers["X-CSRF-Token"]},
+                json={"satellite_image_id": img3["id"]},
+            )
+            assert rgb_job.status_code == 202, rgb_job.text
+            job_id_rgb = rgb_job.json()["id"]
+            for _ in range(30):
+                poll = client.get(f"/api/processing-jobs/{job_id_rgb}").json()
+                if poll["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.2)
+            assert poll["status"] == "completed", poll
+            ndvi_rows = client.get(f"/api/ndvi?field_id={field_id}").json()
+            assert len(ndvi_rows) >= 1
+            assert ndvi_rows[0]["is_available"] is False
+            assert "NIR" in (ndvi_rows[0]["unavailable_reason"] or "")
+
+            # 4. Running 3-band CIR with explicit valid Red=1, NIR=3 computes genuine NDVI = (2400-600)/(2400+600) = 0.6
+            cir_job = client.post(
+                "/api/processing-jobs",
+                headers={"X-CSRF-Token": headers["X-CSRF-Token"]},
+                json={"satellite_image_id": img3["id"], "red_band": 1, "nir_band": 3},
+            )
+            assert cir_job.status_code == 202, cir_job.text
+            job_id_cir = cir_job.json()["id"]
+            for _ in range(30):
+                poll2 = client.get(f"/api/processing-jobs/{job_id_cir}").json()
+                if poll2["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.2)
+            assert poll2["status"] == "completed", poll2
+            ndvi_rows_after = client.get(f"/api/ndvi?field_id={field_id}").json()
+            avail = [r for r in ndvi_rows_after if r["job_id"] == job_id_cir]
+            assert len(avail) == 1
+            assert avail[0]["is_available"] is True
+            assert abs(avail[0]["mean_ndvi"] - 0.6) < 0.01
+
+            # Verify dynamic XYZ/TMS raster tile endpoints & zoom/access checks
+            import math
+            lat_r = math.radians(20.0184)
+            z = 16
+            n = 2**z
+            tx = int((73.8016 + 180.0) / 360.0 * n)
+            ty = int((1.0 - math.asinh(math.tan(lat_r)) / math.pi) / 2.0 * n)
+
+            ndvi_id = avail[0]["id"]
+            seg_rows = client.get(f"/api/segmentation?field_id={field_id}").json()
+            seg_id = next(s["id"] for s in seg_rows if s["job_id"] == job_id_cir)
+
+            for zoom in (12, 14, 16, 18):
+                zn = 2**zoom
+                zx = int((73.8016 + 180.0) / 360.0 * zn)
+                zy = int((1.0 - math.asinh(math.tan(lat_r)) / math.pi) / 2.0 * zn)
+                sat_tile = client.get(f"/api/satellite-images/{img3['id']}/tiles/{zoom}/{zx}/{zy}.png?composite=true_color")
+                assert sat_tile.status_code == 200
+                assert sat_tile.headers.get("content-type") == "image/png"
+                assert sat_tile.headers.get("x-tile-status") == "data"
+                assert sat_tile.content.startswith(b"\x89PNG")
+
+                ndvi_tile = client.get(f"/api/ndvi/{ndvi_id}/tiles/{zoom}/{zx}/{zy}.png")
+                assert ndvi_tile.status_code == 200
+                assert ndvi_tile.headers.get("x-tile-status") == "data"
+                assert ndvi_tile.content.startswith(b"\x89PNG")
+
+                seg_tile = client.get(f"/api/segmentation/{seg_id}/tiles/{zoom}/{zx}/{zy}.png")
+                assert seg_tile.status_code == 200
+                assert seg_tile.headers.get("x-tile-status") == "data"
+                assert seg_tile.content.startswith(b"\x89PNG")
+
+            # Outside bounds returns transparent empty PNG with 200 OK cleanly
+            out_tile = client.get(f"/api/ndvi/{ndvi_id}/tiles/{z}/0/0.png")
+            assert out_tile.status_code == 200
+            assert out_tile.headers.get("x-tile-status") == "empty"
+            assert out_tile.content.startswith(b"\x89PNG")
+
+            # Out-of-range coordinate rejected with 400
+            bad_tile = client.get(f"/api/ndvi/{ndvi_id}/tiles/4/999/0.png")
+            assert bad_tile.status_code == 400
+
+            # Unauthenticated request rejected with 401
+            with httpx.Client(base_url=live_server_url, timeout=10.0) as anon:
+                assert anon.get(f"/api/ndvi/{ndvi_id}/tiles/{z}/{tx}/{ty}.png").status_code == 401

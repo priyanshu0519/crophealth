@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { FileSpreadsheet, FileText, Plus } from "lucide-react";
 import { AppShell } from "@/components/layout/AppShell";
 import { AreaBreakdownChart, NDVITrendChart } from "@/components/charts/AnalyticsCharts";
@@ -22,7 +22,7 @@ export default function AnalyticsReportsPage() {
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     const [dash, flds, reps] = await Promise.all([
       apiRequest<DashboardSummary>("/analytics/dashboard"),
       apiRequest<AgriculturalField[]>("/fields"),
@@ -31,12 +31,12 @@ export default function AnalyticsReportsPage() {
     setSummary(dash);
     setFields(flds);
     setReports(reps);
-    if (!selectedFieldId && flds.length > 0) setSelectedFieldId(flds[0].id);
-  };
+    setSelectedFieldId((prev) => prev || (flds.length > 0 ? flds[0].id : ""));
+  }, []);
 
   useEffect(() => {
     loadData().catch(() => {});
-  }, []);
+  }, [loadData]);
 
   useEffect(() => {
     if (!selectedFieldId) {

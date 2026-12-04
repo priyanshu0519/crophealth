@@ -24,6 +24,7 @@ export function BoundaryDrawerMap({
 }: BoundaryDrawerMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
+  const initialCenterRef = useRef(initialCenter);
   const [mapReady, setMapReady] = useState(false);
   const [vertices, setVertices] = useState<[number, number][]>([]);
 
@@ -45,14 +46,19 @@ export function BoundaryDrawerMap({
           basemap: {
             type: "raster",
             tiles: ["https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"],
+            scheme: "xyz",
             tileSize: 256,
+            minzoom: 0,
+            maxzoom: 17,
             attribution: "Esri World Imagery",
           },
         },
         layers: [{ id: "basemap", type: "raster", source: "basemap" }],
       },
-      center: initialCenter,
+      center: initialCenterRef.current,
       zoom: 13.0,
+      minZoom: 1,
+      maxZoom: 20,
     });
 
     map.addControl(new maplibregl.NavigationControl(), "top-right");
@@ -65,24 +71,8 @@ export function BoundaryDrawerMap({
     });
 
     mapRef.current = map;
-    const handleUseMyGps = async () => {
-    setLocatingGps(true);
-    setSearchError(null);
-    setGpsStatus(null);
-    await locateUser(mapRef.current, {
-      onSuccess: (data) => {
-        const place = data.reverse_geocode?.locality || data.reverse_geocode?.region || "Current GPS";
-        const acc = data.accuracy_m != null ? ` (±${Math.round(data.accuracy_m)}m)` : "";
-        setGpsStatus(`${place}: ${data.latitude.toFixed(5)}°, ${data.longitude.toFixed(5)}°${acc}`);
-      },
-      onError: (msg) => {
-        setSearchError(msg);
-      },
-    });
-    setLocatingGps(false);
-  };
 
-  return () => {
+    return () => {
       map.remove();
       mapRef.current = null;
       setMapReady(false);

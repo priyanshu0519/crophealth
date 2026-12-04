@@ -86,6 +86,13 @@ services:
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
       STAC_API_URL: ${STAC_API_URL:-https://stac.dataspace.copernicus.eu/v1/}
       STAC_COLLECTION: ${STAC_COLLECTION:-sentinel-2-l2a}
+      STAC_FALLBACK_URL: ${STAC_FALLBACK_URL:-https://earth-search.aws.element84.com/v1}
+      CDSE_TOKEN_URL: ${CDSE_TOKEN_URL:-https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token}
+      CDSE_CLIENT_ID: ${CDSE_CLIENT_ID:-}
+      CDSE_CLIENT_SECRET: ${CDSE_CLIENT_SECRET:-}
+      SENTINEL_HUB_BASE_URL: ${SENTINEL_HUB_BASE_URL:-https://sh.dataspace.copernicus.eu}
+      SENTINEL_HUB_CLIENT_ID: ${SENTINEL_HUB_CLIENT_ID:-}
+      SENTINEL_HUB_CLIENT_SECRET: ${SENTINEL_HUB_CLIENT_SECRET:-}
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -121,6 +128,13 @@ services:
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change_me_in_production_min_32_characters}
       STAC_API_URL: ${STAC_API_URL:-https://stac.dataspace.copernicus.eu/v1/}
       STAC_COLLECTION: ${STAC_COLLECTION:-sentinel-2-l2a}
+      STAC_FALLBACK_URL: ${STAC_FALLBACK_URL:-https://earth-search.aws.element84.com/v1}
+      CDSE_TOKEN_URL: ${CDSE_TOKEN_URL:-https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token}
+      CDSE_CLIENT_ID: ${CDSE_CLIENT_ID:-}
+      CDSE_CLIENT_SECRET: ${CDSE_CLIENT_SECRET:-}
+      SENTINEL_HUB_BASE_URL: ${SENTINEL_HUB_BASE_URL:-https://sh.dataspace.copernicus.eu}
+      SENTINEL_HUB_CLIENT_ID: ${SENTINEL_HUB_CLIENT_ID:-}
+      SENTINEL_HUB_CLIENT_SECRET: ${SENTINEL_HUB_CLIENT_SECRET:-}
     volumes:
       - ./ml_models:/app/ml_models:ro
     networks:

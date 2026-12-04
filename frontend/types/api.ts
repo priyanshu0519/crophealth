@@ -81,6 +81,10 @@ export interface SatelliteImage {
   bounds_geojson: GeoJsonPolygon | null;
   true_color_preview_url?: string | null;
   false_color_preview_url?: string | null;
+  true_color_tile_url?: string | null;
+  false_color_tile_url?: string | null;
+  tile_minzoom?: number;
+  tile_maxzoom?: number;
   upload_status: string;
   validation_notes: string | null;
   is_demo: boolean;
@@ -128,6 +132,9 @@ export interface NDVIResult {
   severe_stress_area_ha: number;
   histogram_json: NDVIHistogramBin[];
   overlay_url: string | null;
+  tile_url?: string | null;
+  tile_minzoom?: number;
+  tile_maxzoom?: number;
   overlay_bounds_json: number[] | null;
   disclaimer: string;
   is_demo: boolean;
@@ -149,6 +156,9 @@ export interface SegmentationResult {
   affected_pct: number;
   mean_confidence: number | null;
   overlay_url: string | null;
+  tile_url?: string | null;
+  tile_minzoom?: number;
+  tile_maxzoom?: number;
   overlay_bounds_json: number[] | null;
   affected_regions_geojson: GeoJsonPolygon | null;
   class_breakdown_json: Record<string, number>;

@@ -112,7 +112,8 @@ def _run_exploratory_demo_segmentation(
         prob_map = (1.0 / (1.0 + np.exp(-np.clip(logit, -20.0, 20.0)))).astype(np.float32)
     else:
         # RGB-only fallback: Excess Green Index (ExG = 2G - R - B) low-vigor proxy
-        red, green, blue = tensor_4hw[0], tensor_4hw[1], tensor_4hw[2]
+        # Note: canonical tensor_4hw channel order is [Blue, Green, Red, NIR]
+        blue, green, red = tensor_4hw[0], tensor_4hw[1], tensor_4hw[2]
         exg = 2.0 * green - red - blue
         smoothed = cv2.GaussianBlur(exg.astype(np.float32), (5, 5), sigmaX=1.0)
         logit = (0.08 - smoothed) * 12.0
@@ -173,8 +174,8 @@ def _mask_to_multipolygon_geojson(mask: np.ndarray, meta: RasterMetadata) -> dic
     return mapping(MultiPolygon(polygons[:50]))
 
 
-def _mask_to_rgba_png(mask: np.ndarray) -> bytes:
-    """Render segmentation mask as transparent RGBA PNG (magenta/amber for stressed regions)."""
+def mask_to_rgba_array(mask: np.ndarray) -> np.ndarray:
+    """Convert a binary/nodata segmentation mask (0/1/255) to an (H, W, 4) uint8 RGBA array."""
     h, w = mask.shape
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
     affected = mask == 1
@@ -183,6 +184,12 @@ def _mask_to_rgba_png(mask: np.ndarray) -> bytes:
     rgba[affected] = [234, 88, 12, 195]
     # Healthy crop zones: subtle translucent emerald tint
     rgba[healthy] = [34, 197, 94, 45]
+    return rgba
+
+
+def _mask_to_rgba_png(mask: np.ndarray) -> bytes:
+    """Render segmentation mask as transparent RGBA PNG (amber-coral for stressed regions)."""
+    rgba = mask_to_rgba_array(mask)
     buf = BytesIO()
     Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG")
     return buf.getvalue()

@@ -236,3 +236,177 @@ def test_dataset_builder_field_level_splits():
         assert len(manifest["val"]) > 0
         assert len(manifest["test"]) > 0
         validate_spatial_splits(manifest)
+
+
+def test_sentinel_hub_token_cache_refresh_and_secret_safety(monkeypatch):
+    import httpx
+    from app.services import satellite_stac
+
+    class DummySettings:
+        sentinel_hub_client_id = ""
+        sentinel_hub_client_secret = ""
+        cdse_client_id = "demo-cdse-id"
+        cdse_client_secret = "super-secret-value-xyz"
+        cdse_token_url = "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token"
+
+    satellite_stac._token_cache.invalidate()
+    monkeypatch.setattr(satellite_stac, "get_settings", lambda: DummySettings())
+
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return httpx.Response(200, json={"access_token": "tok-1", "expires_in": 300})
+        if calls["count"] == 2:
+            return httpx.Response(200, json={"access_token": "tok-2", "expires_in": 300})
+        return httpx.Response(401, json={"error": "invalid_client"})
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as client:
+        # First fetch populates cache
+        assert satellite_stac._get_sentinel_hub_access_token(client) == "tok-1"
+        # Second call reuses cached token without HTTP call
+        assert satellite_stac._get_sentinel_hub_access_token(client) == "tok-1"
+        assert calls["count"] == 1
+        # Force refresh fetches a new token
+        assert satellite_stac._get_sentinel_hub_access_token(client, force_refresh=True) == "tok-2"
+        assert calls["count"] == 2
+        # Failure never leaks client_secret in raised exception message
+        with pytest.raises(RuntimeError, match="HTTP 401") as exc_info:
+            satellite_stac._get_sentinel_hub_access_token(client, force_refresh=True)
+        assert "super-secret-value-xyz" not in str(exc_info.value)
+
+    satellite_stac._token_cache.invalidate()
+
+
+def test_tile_coordinate_math_xyz_tms_and_rendering():
+    import math
+    from io import BytesIO
+
+    from app.core.storage import storage_service
+    from app.geospatial.tiles import (
+        clear_tile_caches,
+        estimate_zoom_from_width,
+        normalize_tile_y,
+        render_raster_tile_png,
+        tile_bounds_mercator,
+        tile_bounds_wgs84,
+        validate_tile_coords,
+    )
+    from PIL import Image
+
+    clear_tile_caches()
+
+    # Invalid coordinates raise ValueError
+    with pytest.raises(ValueError):
+        validate_tile_coords(-1, 0, 0)
+    with pytest.raises(ValueError):
+        validate_tile_coords(25, 0, 0)
+    with pytest.raises(ValueError):
+        validate_tile_coords(2, 4, 0)
+
+    # XYZ vs TMS scheme conversion consistency
+    assert normalize_tile_y(4, 5, "xyz") == 5
+    assert normalize_tile_y(4, 10, "tms") == 5
+    assert tile_bounds_wgs84(4, 11, 5, "xyz") == tile_bounds_wgs84(4, 11, 10, "tms")
+    m_minx, m_miny, m_maxx, m_maxy = tile_bounds_mercator(4, 11, 5, "xyz")
+    assert m_maxx > m_minx and m_maxy > m_miny
+
+    # Resolution-based maxzoom calculation
+    _, maxz_s2 = estimate_zoom_from_width(100, [75.80, 30.88, 75.81, 30.89])
+    assert 14 <= maxz_s2 <= 18
+
+    # Create a real 4-band + NDVI GeoTIFF in object storage and render multiple zooms
+    def deg2num(lat: float, lon: float, z: int) -> tuple[int, int]:
+        lat_r = math.radians(lat)
+        n = 2**z
+        return int((lon + 180.0) / 360.0 * n), int((1.0 - math.asinh(math.tan(lat_r)) / math.pi) / 2.0 * n)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        meta = RasterMetadata(
+            width=48,
+            height=48,
+            band_count=4,
+            dtype="float32",
+            crs_epsg=4326,
+            crs_proj4="EPSG:4326",
+            nodata=-9999.0,
+            pixel_scale_x=0.0002,
+            pixel_scale_y=0.0002,
+            origin_x=75.80,
+            origin_y=30.90,
+            bounds=(75.80, 30.8904, 75.8096, 30.90),
+            bounds_wgs84=[75.80, 30.8904, 75.8096, 30.90],
+            bounds_geojson={},
+            backend_used="test",
+        )
+        arr = np.ones((4, 48, 48), dtype=np.float32) * 900.0
+        arr[2, :, :] = 600.0
+        arr[3, :, :] = 3000.0
+        arr[:, 0:4, 0:4] = -9999.0  # NoData corner
+        sat_tif = tmp_dir / "tile_test_sat.tif"
+        write_geotiff(sat_tif, arr, meta, nodata=-9999.0)
+        storage_service.put_file("test_tiles/sat.tif", sat_tif, content_type="image/tiff")
+
+        ndvi_meta = RasterMetadata(**{**meta.__dict__, "band_count": 1})
+        ndvi_arr = np.full((1, 48, 48), 0.66, dtype=np.float32)
+        ndvi_arr[0, 0:4, 0:4] = -9999.0
+        ndvi_tif = tmp_dir / "tile_test_ndvi.tif"
+        write_geotiff(ndvi_tif, ndvi_arr, ndvi_meta, nodata=-9999.0)
+        storage_service.put_file("test_tiles/ndvi.tif", ndvi_tif, content_type="image/tiff")
+
+        for z in (12, 14, 16, 18):
+            tx, ty = deg2num(30.895, 75.805, z)
+            png_sat, has_sat = render_raster_tile_png(
+                storage_key="test_tiles/sat.tif",
+                mode="composite",
+                z=z,
+                x=tx,
+                y=ty,
+                band_mapping={"blue": 1, "green": 2, "red": 3, "nir": 4},
+                composite="false_color",
+                bounds_wgs84=meta.bounds_wgs84,
+            )
+            assert has_sat is True
+            im = Image.open(BytesIO(png_sat))
+            assert im.size == (256, 256)
+            assert im.mode == "RGBA"
+
+            # Equivalent TMS coordinate renders identical data
+            ty_tms = (1 << z) - 1 - ty
+            png_ndvi_xyz, has_ndvi_xyz = render_raster_tile_png(
+                storage_key="test_tiles/ndvi.tif",
+                mode="ndvi",
+                z=z,
+                x=tx,
+                y=ty,
+                scheme="xyz",
+                bounds_wgs84=meta.bounds_wgs84,
+            )
+            png_ndvi_tms, has_ndvi_tms = render_raster_tile_png(
+                storage_key="test_tiles/ndvi.tif",
+                mode="ndvi",
+                z=z,
+                x=tx,
+                y=ty_tms,
+                scheme="tms",
+                bounds_wgs84=meta.bounds_wgs84,
+            )
+            assert has_ndvi_xyz is True and has_ndvi_tms is True
+            assert png_ndvi_xyz == png_ndvi_tms
+
+        # Tile outside raster coverage safely returns empty transparent 256x256 PNG
+        empty_png, has_empty = render_raster_tile_png(
+            storage_key="test_tiles/ndvi.tif",
+            mode="ndvi",
+            z=14,
+            x=0,
+            y=0,
+            bounds_wgs84=meta.bounds_wgs84,
+        )
+        assert has_empty is False
+        assert Image.open(BytesIO(empty_png)).getextrema()[3] == (0, 0)
+
+    clear_tile_caches()

@@ -1,9 +1,9 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
-import { Layers, LocateFixed, Maximize2 } from "lucide-react";
-import { resolveOverlayUrl } from "@/lib/api";
+import { Layers, Loader2, LocateFixed, Maximize2 } from "lucide-react";
+import { BACKEND_ORIGIN, resolveOverlayUrl } from "@/lib/api";
 import { locateUser } from "@/lib/location";
 import type {
   AgriculturalField,
@@ -20,23 +20,36 @@ import { Button } from "@/components/ui/button";
 
 type BasemapId = "satellite" | "osm" | "light";
 
-const BASEMAP_TILES: Record<BasemapId, { label: string; tiles: string[]; attribution: string }> = {
+const BASEMAP_TILES: Record<
+  BasemapId,
+  { label: string; tiles: string[]; attribution: string; minzoom: number; maxzoom: number }
+> = {
   satellite: {
     label: "Satellite Imagery",
     tiles: ["https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"],
     attribution: "Esri World Imagery",
+    minzoom: 0,
+    maxzoom: 17,
   },
   osm: {
     label: "OpenStreetMap",
     tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
     attribution: "OpenStreetMap contributors",
+    minzoom: 0,
+    maxzoom: 19,
   },
   light: {
     label: "Carto Light",
     tiles: ["https://basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png"],
     attribution: "CARTO / OpenStreetMap",
+    minzoom: 0,
+    maxzoom: 20,
   },
 };
+
+function findFirstExistingLayer(map: maplibregl.Map, candidates: string[]): string | undefined {
+  return candidates.find((id) => Boolean(map.getLayer(id)));
+}
 
 interface GeospatialMapProps {
   fields: AgriculturalField[];
@@ -119,7 +132,10 @@ export function GeospatialMap({
   const mapRef = useRef<maplibregl.Map | null>(null);
   const popupRef = useRef<maplibregl.Popup | null>(null);
   const userMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const appliedBasemapRef = useRef<BasemapId>("satellite");
   const [mapReady, setMapReady] = useState(false);
+  const [tilesLoading, setTilesLoading] = useState(false);
+  const [tileError, setTileError] = useState<string | null>(null);
 
   const [basemap, setBasemap] = useState<BasemapId>("satellite");
   const [showBoundaries, setShowBoundaries] = useState(true);
@@ -130,6 +146,13 @@ export function GeospatialMap({
   const [showSegmentation, setShowSegmentation] = useState(true);
   const [ndviOpacity, setNdviOpacity] = useState(0.78);
   const [segOpacity, setSegOpacity] = useState(0.8);
+  const initialFieldsRef = useRef(fields);
+  const compositeOpacityRef = useRef(compositeOpacity);
+  const ndviOpacityRef = useRef(ndviOpacity);
+  const segOpacityRef = useRef(segOpacity);
+  compositeOpacityRef.current = compositeOpacity;
+  ndviOpacityRef.current = ndviOpacity;
+  segOpacityRef.current = segOpacity;
   const [locating, setLocating] = useState(false);
   const [detectedLocation, setDetectedLocation] = useState<LocationDetectResponse | null>(null);
   const [locationError, setLocationError] = useState<string | null>(null);
@@ -144,16 +167,27 @@ export function GeospatialMap({
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
-    const initialCenter: [number, number] = fields.length ? getPolygonCenter(fields[0]) : [73.771, 19.993];
+    const initialCenter: [number, number] = initialFieldsRef.current.length
+      ? getPolygonCenter(initialFieldsRef.current[0])
+      : [73.771, 19.993];
     const map = new maplibregl.Map({
       container: containerRef.current,
+      transformRequest: (url) => {
+        if ((BACKEND_ORIGIN && url.startsWith(BACKEND_ORIGIN)) || url.startsWith("/api/")) {
+          return { url, credentials: "include" };
+        }
+        return { url };
+      },
       style: {
         version: 8,
         sources: {
           basemap: {
             type: "raster",
             tiles: BASEMAP_TILES.satellite.tiles,
+            scheme: "xyz",
             tileSize: 256,
+            minzoom: BASEMAP_TILES.satellite.minzoom,
+            maxzoom: BASEMAP_TILES.satellite.maxzoom,
             attribution: BASEMAP_TILES.satellite.attribution,
           },
         },
@@ -161,6 +195,8 @@ export function GeospatialMap({
       },
       center: initialCenter,
       zoom: 13.8,
+      minZoom: 1,
+      maxZoom: 20,
     });
 
     map.addControl(new maplibregl.NavigationControl(), "top-right");
@@ -168,6 +204,18 @@ export function GeospatialMap({
 
     map.on("load", () => {
       setMapReady(true);
+    });
+    map.on("dataloading", () => {
+      setTilesLoading(true);
+    });
+    map.on("idle", () => {
+      setTilesLoading(false);
+    });
+    map.on("error", (ev) => {
+      const sourceId = (ev as { sourceId?: string }).sourceId;
+      if (sourceId && ["sat-composite-source", "ndvi-overlay-source", "seg-overlay-source"].includes(sourceId)) {
+        setTileError("Analytical raster tiles unavailable for this selection. Base imagery remains active.");
+      }
     });
 
     mapRef.current = map;
@@ -220,10 +268,10 @@ export function GeospatialMap({
     };
   }, [fields, segmentationResult?.affected_regions_geojson, mapReady]);
 
-  // Basemap switcher
+  // Basemap switcher (avoid unnecessary recreation on initial load)
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!map || !mapReady || appliedBasemapRef.current === basemap) return;
     if (map.getLayer("basemap-layer")) map.removeLayer("basemap-layer");
     if (map.getSource("basemap")) map.removeSource("basemap");
 
@@ -231,11 +279,15 @@ export function GeospatialMap({
     map.addSource("basemap", {
       type: "raster",
       tiles: cfg.tiles,
+      scheme: "xyz",
       tileSize: 256,
+      minzoom: cfg.minzoom,
+      maxzoom: cfg.maxzoom,
       attribution: cfg.attribution,
     });
     const firstLayerId = map.getStyle().layers?.[0]?.id;
     map.addLayer({ id: "basemap-layer", type: "raster", source: "basemap" }, firstLayerId);
+    appliedBasemapRef.current = basemap;
   }, [basemap, mapReady]);
 
   // Field boundary polygons layer
@@ -299,7 +351,7 @@ export function GeospatialMap({
     if (map.getLayer("fields-outline")) map.setLayoutProperty("fields-outline", "visibility", vis);
   }, [fields, selectedFieldId, showBoundaries, mapReady, onSelectField]);
 
-  // Satellite True-Color / False-Color composite raster overlay
+  // Satellite True-Color / False-Color composite raster overlay (dynamic XYZ tiles with static fallback)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -317,22 +369,54 @@ export function GeospatialMap({
       if (map.getSource("sat-composite-source")) map.removeSource("sat-composite-source");
     };
 
-    const rawPath =
-      compositeMode === "false_color"
-        ? satelliteImage?.false_color_preview_url ||
-          (satelliteImage ? `/api/satellite-images/${satelliteImage.id}/preview?composite=false_color` : null)
-        : satelliteImage?.true_color_preview_url ||
-          (satelliteImage ? `/api/satellite-images/${satelliteImage.id}/preview?composite=true_color` : null);
-    const url = resolveOverlayUrl(rawPath);
     const bounds = getBoundsArray(satelliteImage?.bounds_geojson) || ndviResult?.overlay_bounds_json;
+    const rawTilePath =
+      compositeMode === "false_color"
+        ? satelliteImage?.false_color_tile_url ||
+          (satelliteImage ? `/api/satellite-images/${satelliteImage.id}/tiles/{z}/{x}/{y}.png?composite=false_color` : null)
+        : satelliteImage?.true_color_tile_url ||
+          (satelliteImage ? `/api/satellite-images/${satelliteImage.id}/tiles/{z}/{x}/{y}.png?composite=true_color` : null);
+    const tileUrl = resolveOverlayUrl(rawTilePath);
 
-    if (!url || !bounds || bounds.length !== 4 || !showComposite) {
+    if (!tileUrl || !bounds || bounds.length !== 4 || !showComposite) {
       cleanup();
       return;
     }
 
+    setTileError(null);
     const [minLon, minLat, maxLon, maxLat] = bounds;
-    fetch(url, { credentials: "include" })
+    const beforeLayer = findFirstExistingLayer(map, [
+      "ndvi-overlay-layer",
+      "seg-overlay-layer",
+      "fields-fill",
+      "fields-outline",
+      "seg-vector-outline",
+    ]);
+
+    if (tileUrl.includes("{z}")) {
+      cleanup();
+      map.addSource("sat-composite-source", {
+        type: "raster",
+        tiles: [tileUrl],
+        scheme: "xyz",
+        tileSize: 256,
+        minzoom: satelliteImage?.tile_minzoom ?? 0,
+        maxzoom: satelliteImage?.tile_maxzoom ?? 16,
+        bounds: [minLon, minLat, maxLon, maxLat],
+      });
+      map.addLayer(
+        {
+          id: "sat-composite-layer",
+          type: "raster",
+          source: "sat-composite-source",
+          paint: { "raster-opacity": compositeOpacityRef.current },
+        },
+        beforeLayer
+      );
+      return cleanup;
+    }
+
+    fetch(tileUrl, { credentials: "include" })
       .then((res) => (res.ok ? res.blob() : null))
       .then((blob) => {
         if (cancelled || !blob || !mapRef.current) return;
@@ -349,28 +433,25 @@ export function GeospatialMap({
             [minLon, minLat],
           ],
         });
-        const beforeLayer = map.getLayer("ndvi-overlay-layer")
-          ? "ndvi-overlay-layer"
-          : map.getLayer("fields-outline")
-            ? "fields-outline"
-            : undefined;
         map.addLayer(
           {
             id: "sat-composite-layer",
             type: "raster",
             source: "sat-composite-source",
-            paint: { "raster-opacity": compositeOpacity },
+            paint: { "raster-opacity": compositeOpacityRef.current },
           },
           beforeLayer
         );
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setTileError("Unable to load satellite composite layer.");
+      });
 
     return () => {
       cancelled = true;
       cleanup();
     };
-  }, [satelliteImage?.id, compositeMode, showComposite, mapReady]);
+  }, [satelliteImage, ndviResult?.overlay_bounds_json, compositeMode, showComposite, mapReady]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -379,7 +460,7 @@ export function GeospatialMap({
     }
   }, [compositeOpacity, mapReady]);
 
-  // Helper to attach authenticated image overlay as Blob URL
+  // NDVI heatmap overlay (dynamic XYZ tiles with static fallback)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -397,15 +478,52 @@ export function GeospatialMap({
       if (map.getSource("ndvi-overlay-source")) map.removeSource("ndvi-overlay-source");
     };
 
-    const url = resolveOverlayUrl(ndviResult?.overlay_url || null);
     const bounds = ndviResult?.overlay_bounds_json;
-    if (!url || !bounds || bounds.length !== 4 || !showNdvi) {
+    const rawTileUrl = ndviResult?.is_available
+      ? ndviResult.tile_url || resolveOverlayUrl(`/api/ndvi/${ndviResult.id}/tiles/{z}/{x}/{y}.png`)
+      : null;
+    const resolvedTileUrl = resolveOverlayUrl(rawTileUrl);
+    const fallbackUrl = resolveOverlayUrl(ndviResult?.overlay_url || null);
+    const activeUrl = resolvedTileUrl || fallbackUrl;
+
+    if (!activeUrl || !bounds || bounds.length !== 4 || !showNdvi || !ndviResult?.is_available) {
       cleanup();
       return;
     }
 
+    setTileError(null);
     const [minLon, minLat, maxLon, maxLat] = bounds;
-    fetch(url, { credentials: "include" })
+    const beforeLayer = findFirstExistingLayer(map, [
+      "seg-overlay-layer",
+      "fields-fill",
+      "fields-outline",
+      "seg-vector-outline",
+    ]);
+
+    if (activeUrl.includes("{z}")) {
+      cleanup();
+      map.addSource("ndvi-overlay-source", {
+        type: "raster",
+        tiles: [activeUrl],
+        scheme: "xyz",
+        tileSize: 256,
+        minzoom: ndviResult.tile_minzoom ?? 0,
+        maxzoom: ndviResult.tile_maxzoom ?? 16,
+        bounds: [minLon, minLat, maxLon, maxLat],
+      });
+      map.addLayer(
+        {
+          id: "ndvi-overlay-layer",
+          type: "raster",
+          source: "ndvi-overlay-source",
+          paint: { "raster-opacity": ndviOpacityRef.current },
+        },
+        beforeLayer
+      );
+      return cleanup;
+    }
+
+    fetch(activeUrl, { credentials: "include" })
       .then((res) => (res.ok ? res.blob() : null))
       .then((blob) => {
         if (cancelled || !blob || !mapRef.current) return;
@@ -422,24 +540,35 @@ export function GeospatialMap({
             [minLon, minLat],
           ],
         });
-        const beforeLayer = map.getLayer("fields-outline") ? "fields-outline" : undefined;
         map.addLayer(
           {
             id: "ndvi-overlay-layer",
             type: "raster",
             source: "ndvi-overlay-source",
-            paint: { "raster-opacity": ndviOpacity },
+            paint: { "raster-opacity": ndviOpacityRef.current },
           },
           beforeLayer
         );
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setTileError("Unable to load NDVI heatmap layer.");
+      });
 
     return () => {
       cancelled = true;
       cleanup();
     };
-  }, [ndviResult?.id, ndviResult?.overlay_url, showNdvi, mapReady]);
+  }, [
+    ndviResult?.id,
+    ndviResult?.is_available,
+    ndviResult?.tile_url,
+    ndviResult?.tile_minzoom,
+    ndviResult?.tile_maxzoom,
+    ndviResult?.overlay_url,
+    ndviResult?.overlay_bounds_json,
+    showNdvi,
+    mapReady,
+  ]);
 
   // Update NDVI opacity live
   useEffect(() => {
@@ -449,7 +578,7 @@ export function GeospatialMap({
     }
   }, [ndviOpacity, mapReady]);
 
-  // Segmentation overlay PNG + vector polygons
+  // Segmentation overlay PNG tiles + vector polygons
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -469,15 +598,65 @@ export function GeospatialMap({
       if (map.getSource("seg-vector-source")) map.removeSource("seg-vector-source");
     };
 
-    const url = resolveOverlayUrl(segmentationResult?.overlay_url || null);
     const bounds = segmentationResult?.overlay_bounds_json;
-    if (!url || !bounds || bounds.length !== 4 || !showSegmentation) {
+    const rawTileUrl = segmentationResult
+      ? segmentationResult.tile_url || `/api/segmentation/${segmentationResult.id}/tiles/{z}/{x}/{y}.png`
+      : null;
+    const activeUrl = resolveOverlayUrl(rawTileUrl) || resolveOverlayUrl(segmentationResult?.overlay_url || null);
+
+    if (!activeUrl || !bounds || bounds.length !== 4 || !showSegmentation || !segmentationResult) {
       cleanup();
       return;
     }
 
+    setTileError(null);
     const [minLon, minLat, maxLon, maxLat] = bounds;
-    fetch(url, { credentials: "include" })
+    const beforeLayer = findFirstExistingLayer(map, ["fields-fill", "fields-outline"]);
+
+    const addVectorOverlay = () => {
+      if (segmentationResult.affected_regions_geojson && mapRef.current) {
+        map.addSource("seg-vector-source", {
+          type: "geojson",
+          data: {
+            type: "Feature",
+            properties: {},
+            geometry: segmentationResult.affected_regions_geojson as GeoJSON.Geometry,
+          },
+        });
+        map.addLayer({
+          id: "seg-vector-outline",
+          type: "line",
+          source: "seg-vector-source",
+          paint: { "line-color": "#F97316", "line-width": 1.8, "line-dasharray": [2, 1] },
+        });
+      }
+    };
+
+    if (activeUrl.includes("{z}")) {
+      cleanup();
+      map.addSource("seg-overlay-source", {
+        type: "raster",
+        tiles: [activeUrl],
+        scheme: "xyz",
+        tileSize: 256,
+        minzoom: segmentationResult.tile_minzoom ?? 0,
+        maxzoom: segmentationResult.tile_maxzoom ?? 16,
+        bounds: [minLon, minLat, maxLon, maxLat],
+      });
+      map.addLayer(
+        {
+          id: "seg-overlay-layer",
+          type: "raster",
+          source: "seg-overlay-source",
+          paint: { "raster-opacity": segOpacityRef.current },
+        },
+        beforeLayer
+      );
+      addVectorOverlay();
+      return cleanup;
+    }
+
+    fetch(activeUrl, { credentials: "include" })
       .then((res) => (res.ok ? res.blob() : null))
       .then((blob) => {
         if (cancelled || !blob || !mapRef.current) return;
@@ -494,41 +673,30 @@ export function GeospatialMap({
             [minLon, minLat],
           ],
         });
-        const beforeLayer = map.getLayer("fields-outline") ? "fields-outline" : undefined;
         map.addLayer(
           {
             id: "seg-overlay-layer",
             type: "raster",
             source: "seg-overlay-source",
-            paint: { "raster-opacity": segOpacity },
+            paint: { "raster-opacity": segOpacityRef.current },
           },
           beforeLayer
         );
-
-        if (segmentationResult?.affected_regions_geojson) {
-          map.addSource("seg-vector-source", {
-            type: "geojson",
-            data: {
-              type: "Feature",
-              properties: {},
-              geometry: segmentationResult.affected_regions_geojson as GeoJSON.Geometry,
-            },
-          });
-          map.addLayer({
-            id: "seg-vector-outline",
-            type: "line",
-            source: "seg-vector-source",
-            paint: { "line-color": "#F97316", "line-width": 1.8, "line-dasharray": [2, 1] },
-          });
-        }
+        addVectorOverlay();
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setTileError("Unable to load segmentation mask layer.");
+      });
 
     return () => {
       cancelled = true;
       cleanup();
     };
-  }, [segmentationResult?.id, segmentationResult?.overlay_url, showSegmentation, mapReady]);
+  }, [
+    segmentationResult,
+    showSegmentation,
+    mapReady,
+  ]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -537,24 +705,26 @@ export function GeospatialMap({
     }
   }, [segOpacity, mapReady]);
 
-  const fitSelectedField = () => {
+  const fitSelectedField = useCallback(() => {
     const map = mapRef.current;
     const field = fields.find((f) => f.id === selectedFieldId) || fields[0];
     if (!map || !field) return;
-    const ring = (field.boundary.coordinates as number[][][])?.[0] || [];
-    if (!ring.length) return;
-    const bounds = ring.reduce(
-      (b, pt) => b.extend([pt[0], pt[1]] as [number, number]),
-      new maplibregl.LngLatBounds([ring[0][0], ring[0][1]], [ring[0][0], ring[0][1]])
+    const bbox = getBoundsArray(field.boundary);
+    if (!bbox) return;
+    map.fitBounds(
+      [
+        [bbox[0], bbox[1]],
+        [bbox[2], bbox[3]],
+      ],
+      { padding: 70, maxZoom: 16.5, duration: 700 }
     );
-    map.fitBounds(bounds, { padding: 70, duration: 700 });
-  };
+  }, [fields, selectedFieldId]);
 
   useEffect(() => {
     if (mapReady && selectedFieldId) {
       fitSelectedField();
     }
-  }, [selectedFieldId, mapReady]);
+  }, [selectedFieldId, mapReady, fitSelectedField]);
 
   const handleLocateMe = async () => {
     setLocating(true);
@@ -582,6 +752,13 @@ export function GeospatialMap({
   return (
     <div className={`relative w-full overflow-hidden rounded-xl border border-border bg-canopy-950 ${heightClass}`}>
       <div ref={containerRef} className="h-full w-full" />
+
+      {tilesLoading && (
+        <div className="pointer-events-none absolute right-14 top-3 z-10 flex items-center gap-1.5 rounded-lg border border-white/15 bg-canopy-950/85 px-2.5 py-1 text-[11px] text-emerald-100 shadow backdrop-blur">
+          <Loader2 className="h-3 w-3 animate-spin" />
+          <span>Loading tiles...</span>
+        </div>
+      )}
 
       {/* Top-Left Layer Controls */}
       <div className="absolute left-3 top-3 z-10 w-64 rounded-xl border border-white/15 bg-canopy-950/90 p-3.5 text-white shadow-xl backdrop-blur">
@@ -753,6 +930,14 @@ export function GeospatialMap({
         )}
         {locationError && (
           <p className="mt-1.5 border-t border-white/10 pt-1.5 text-[10px] text-amber-300">{locationError}</p>
+        )}
+        {ndviResult && !ndviResult.is_available && showNdvi && (
+          <p className="mt-1.5 border-t border-white/10 pt-1.5 text-[10px] text-amber-200">
+            NDVI overlay unavailable: {ndviResult.unavailable_reason || "missing NIR band"} (base map remains active)
+          </p>
+        )}
+        {tileError && (
+          <p className="mt-1.5 border-t border-white/10 pt-1.5 text-[10px] text-amber-300">{tileError}</p>
         )}
       </div>
     </div>
