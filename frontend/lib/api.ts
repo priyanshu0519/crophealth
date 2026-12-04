@@ -1,7 +1,28 @@
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "http://localhost:8000/api";
+export const API_BASE =
+  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "/api";
 
-export const BACKEND_ORIGIN = API_BASE.replace(/\/api$/, "");
+export const BACKEND_ORIGIN = API_BASE.startsWith("http") ? API_BASE.replace(/\/api$/, "") : "";
+
+/**
+ * Resolve an API route for browser requests (relative `/api` on Vercel shared domain)
+ * or server-side function calls (reading the `BACKEND_URL` service binding at runtime).
+ */
+export function resolveApiUrl(path: string): string {
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  if (typeof window === "undefined") {
+    const boundBackendUrl = process.env.BACKEND_URL;
+    if (boundBackendUrl) {
+      const apiPath = normalizedPath.startsWith("/api/") ? normalizedPath : `/api${normalizedPath}`;
+      return new URL(apiPath, boundBackendUrl).toString();
+    }
+    if (API_BASE.startsWith("http")) {
+      return `${API_BASE}${normalizedPath}`;
+    }
+    const fallbackOrigin = process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "http://127.0.0.1:3000";
+    return `${fallbackOrigin}/api${normalizedPath}`;
+  }
+  return `${API_BASE}${normalizedPath}`;
+}
 
 let inMemoryCsrfToken: string | null = null;
 
@@ -59,7 +80,7 @@ export async function apiRequest<T>(
     }
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(resolveApiUrl(path), {
     ...options,
     headers,
     credentials: "include",
@@ -72,7 +93,7 @@ export async function apiRequest<T>(
     !path.startsWith("/auth/register") &&
     !path.startsWith("/auth/refresh")
   ) {
-    const refreshRes = await fetch(`${API_BASE}/auth/refresh`, {
+    const refreshRes = await fetch(resolveApiUrl("/auth/refresh"), {
       method: "POST",
       credentials: "include",
     });
@@ -99,7 +120,7 @@ export function uploadSatelliteWithProgress(
 ): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${API_BASE}/satellite-images/upload`, true);
+    xhr.open("POST", resolveApiUrl("/satellite-images/upload"), true);
     xhr.withCredentials = true;
 
     const csrf = getCsrfCookie();
@@ -146,14 +167,14 @@ export function resolveOverlayUrl(relativePath: string | null): string | null {
 export async function authenticatedDownload(apiPath: string, fallbackFilename: string): Promise<void> {
   const normalized = apiPath.startsWith("/api/") ? apiPath.slice(4) : apiPath;
   const doFetch = () =>
-    fetch(`${API_BASE}${normalized}`, {
+    fetch(resolveApiUrl(normalized), {
       method: "GET",
       credentials: "include",
     });
 
   let res = await doFetch();
   if (res.status === 401) {
-    const refreshRes = await fetch(`${API_BASE}/auth/refresh`, {
+    const refreshRes = await fetch(resolveApiUrl("/auth/refresh"), {
       method: "POST",
       credentials: "include",
     });

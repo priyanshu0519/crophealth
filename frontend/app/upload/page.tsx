@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { apiRequest, ApiError, getCsrfCookie, uploadSatelliteWithProgress } from "@/lib/api";
+import { apiRequest, ApiError, uploadSatelliteWithProgress } from "@/lib/api";
 import { formatBytes } from "@/lib/utils";
 import type {
   AgriculturalField,
@@ -22,9 +22,6 @@ import type {
   STACSceneItem,
   STACSearchResponse,
 } from "@/types/api";
-
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") || "http://localhost:8000/api";
 
 export default function UploadPage() {
   const [fields, setFields] = useState<AgriculturalField[]>([]);
@@ -275,21 +272,10 @@ export default function UploadPage() {
       if (cloudCover !== "") form.append("cloud_cover_pct", cloudCover);
       form.append("auto_process", "false");
 
-      const headers: Record<string, string> = {};
-      const csrf = getCsrfCookie();
-      if (csrf) headers["X-CSRF-Token"] = csrf;
-
-      const res = await fetch(`${API_BASE}/satellite-images/upload-bands`, {
+      const created = await apiRequest<SatelliteImage>("/satellite-images/upload-bands", {
         method: "POST",
         body: form,
-        headers,
-        credentials: "include",
       });
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => ({}));
-        throw new ApiError(res.status, String(errBody?.detail || "Separate band upload failed."));
-      }
-      const created = (await res.json()) as SatelliteImage;
       setUploadedImage(created);
       await loadWorkspace();
     } catch (err) {

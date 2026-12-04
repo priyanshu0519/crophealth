@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { formatArea, formatBytes, formatNdvi } from "@/lib/utils";
 import { AuthProvider } from "@/lib/auth-context";
 import { locateUser } from "@/lib/location";
+import { resolveApiUrl } from "@/lib/api";
 import LandingPage from "@/app/page";
 
 describe("Utility formatters", () => {
@@ -87,5 +88,25 @@ describe("Geolocation helper", () => {
 
     fetchSpy.mockRestore();
     Object.defineProperty(navigator, "geolocation", { configurable: true, value: originalGeo });
+  });
+
+  it("resolves browser routes relatively via /api and uses BACKEND_URL on server runtimes", () => {
+    expect(resolveApiUrl("/farms")).toBe("/api/farms");
+    const origWindow = globalThis.window;
+    const origBackendUrl = process.env.BACKEND_URL;
+    try {
+      // Simulate server function runtime with Vercel service binding injected
+      // @ts-expect-error testing server branch without window
+      delete globalThis.window;
+      process.env.BACKEND_URL = "https://backend-internal.vercel.run";
+      expect(resolveApiUrl("/farms")).toBe("https://backend-internal.vercel.run/api/farms");
+    } finally {
+      globalThis.window = origWindow;
+      if (origBackendUrl === undefined) {
+        delete process.env.BACKEND_URL;
+      } else {
+        process.env.BACKEND_URL = origBackendUrl;
+      }
+    }
   });
 });
