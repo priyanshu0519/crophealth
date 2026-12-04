@@ -40,6 +40,13 @@ jobs:
           node-version: "22"
       - name: Install npm dependencies
         run: npm ci
+      # The lockfile records Rollup's optionalDependencies metadata but is missing
+      # the Linux x64 package entry. Install the exact locked version without
+      # changing package.json or package-lock.json.
+      - name: Ensure Rollup Linux native binary is installed
+        run: |
+          ROLLUP_VERSION="$(node -p "require('rollup/package.json').version")"
+          npm install --no-save --package-lock=false "@rollup/rollup-linux-x64-gnu@$ROLLUP_VERSION"
       - name: TypeScript strict check
         run: npm run typecheck
       - name: ESLint check
