@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
   Check,
@@ -81,22 +81,23 @@ export default function FarmsPage() {
   const [newShareUrl, setNewShareUrl] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
-  const loadAll = async () => {
+  const loadAll = useCallback(async () => {
     const [fm, fl] = await Promise.all([
       apiRequest<Farm[]>("/farms"),
       apiRequest<AgriculturalField[]>("/fields"),
     ]);
     setFarms(fm);
     setFields(fl);
-    if (!targetFarmId && fm.length > 0) {
+    setTargetFarmId((prev) => {
+      if (prev || fm.length === 0) return prev;
       const editable = fm.find((item) => item.access_role === "owner" || item.access_role === "editor") || fm[0];
-      setTargetFarmId(editable.id);
-    }
-  };
+      return editable.id;
+    });
+  }, []);
 
   useEffect(() => {
     loadAll().catch(() => {});
-  }, []);
+  }, [loadAll]);
 
   const loadSharingDetails = async (farm: Farm) => {
     setSharingFarm(farm);

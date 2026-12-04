@@ -1,8 +1,9 @@
 import React from "react";
 import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { formatArea, formatBytes, formatNdvi } from "@/lib/utils";
 import { AuthProvider } from "@/lib/auth-context";
+import { locateUser } from "@/lib/location";
 import LandingPage from "@/app/page";
 
 describe("Utility formatters", () => {
@@ -29,5 +30,62 @@ describe("Landing page component", () => {
     expect(screen.getByText(/Academic Context/i)).toBeInTheDocument();
     expect(screen.getByText(/Dr\. Honey Sharma/i)).toBeInTheDocument();
     expect(screen.getByText(/do not replace laboratory pathogen diagnosis/i)).toBeInTheDocument();
+  });
+});
+
+describe("Geolocation helper", () => {
+  it("flies MapLibre map and posts coordinates to /location/detect", async () => {
+    const flyTo = vi.fn();
+    const fakeMap = { flyTo } as unknown as Parameters<typeof locateUser>[0];
+
+    const originalGeo = navigator.geolocation;
+    Object.defineProperty(navigator, "geolocation", {
+      configurable: true,
+      value: {
+        getCurrentPosition: (success: PositionCallback) => {
+          success({
+            coords: {
+              latitude: 30.89,
+              longitude: 75.81,
+              accuracy: 10,
+              altitude: null,
+              altitudeAccuracy: null,
+              heading: null,
+              speed: null,
+              toJSON: () => ({}),
+            },
+            timestamp: Date.now(),
+            toJSON: () => ({}),
+          } as GeolocationPosition);
+        },
+      },
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          latitude: 30.89,
+          longitude: 75.81,
+          accuracy_m: 10,
+          point_geojson: { type: "Point", coordinates: [75.81, 30.89] },
+          containing_fields: [],
+          nearest_field: null,
+          nearby_fields: [],
+          reverse_geocode: null,
+          detected_at: new Date().toISOString(),
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    const onSuccess = vi.fn();
+    const result = await locateUser(fakeMap, { onSuccess });
+    expect(flyTo).toHaveBeenCalledWith({ center: [75.81, 30.89], zoom: 16, essential: true });
+    expect(fetchSpy).toHaveBeenCalled();
+    expect(result?.latitude).toBe(30.89);
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+
+    fetchSpy.mockRestore();
+    Object.defineProperty(navigator, "geolocation", { configurable: true, value: originalGeo });
   });
 });

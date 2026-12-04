@@ -29,8 +29,8 @@ class NDVIOutput:
     overlay_png_bytes: bytes | None
 
 
-def _ndvi_to_rgba_png(ndvi: np.ndarray, valid_mask: np.ndarray) -> bytes:
-    """Render NDVI [-1, 1] into a transparent RGBA PNG overlay using a scientific vegetation palette."""
+def ndvi_to_rgba_array(ndvi: np.ndarray, valid_mask: np.ndarray) -> np.ndarray:
+    """Convert an NDVI [-1, 1] array and valid mask to an (H, W, 4) uint8 RGBA image array."""
     h, w = ndvi.shape
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
 
@@ -58,7 +58,12 @@ def _ndvi_to_rgba_png(ndvi: np.ndarray, valid_mask: np.ndarray) -> bytes:
     rgba[:, :, 1] = np.clip(g, 0, 255).astype(np.uint8)
     rgba[:, :, 2] = np.clip(b, 0, 255).astype(np.uint8)
     rgba[:, :, 3] = np.where(valid_mask, 210, 0).astype(np.uint8)
+    return rgba
 
+
+def _ndvi_to_rgba_png(ndvi: np.ndarray, valid_mask: np.ndarray) -> bytes:
+    """Render NDVI [-1, 1] into a transparent RGBA PNG overlay using a scientific vegetation palette."""
+    rgba = ndvi_to_rgba_array(ndvi, valid_mask)
     buf = BytesIO()
     Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG")
     return buf.getvalue()
@@ -95,11 +100,33 @@ def compute_ndvi_analysis(
             overlay_png_bytes=None,
         )
 
-    if red_band < 1 or red_band > band_count or nir_band < 1 or nir_band > band_count or red_band == nir_band:
+    if red_band == nir_band:
         return NDVIOutput(
             is_available=False,
             unavailable_reason=(
-                f"Invalid band selection (Red={red_band}, NIR={nir_band}) for raster with {band_count} band(s)."
+                f"Invalid band selection (Red={red_band}, NIR={nir_band}) for raster with {band_count} band(s). "
+                "Red and NIR must reference distinct spectral bands."
+            ),
+            ndvi_array=None,
+            valid_mask=None,
+            mean_ndvi=None,
+            min_ndvi=None,
+            max_ndvi=None,
+            std_ndvi=None,
+            valid_pixel_pct=0.0,
+            healthy_area_ha=0.0,
+            moderate_stress_area_ha=0.0,
+            severe_stress_area_ha=0.0,
+            histogram=[],
+            overlay_png_bytes=None,
+        )
+
+    if red_band < 1 or red_band > band_count or nir_band < 1 or nir_band > band_count:
+        return NDVIOutput(
+            is_available=False,
+            unavailable_reason=(
+                f"Invalid band selection (Red={red_band}, NIR={nir_band}) for raster with {band_count} band(s). "
+                f"Select valid spectral indices within 1..{band_count}, or upload a 4-band / separate Red+NIR GeoTIFF if this is standard RGB imagery."
             ),
             ndvi_array=None,
             valid_mask=None,

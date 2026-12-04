@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import accessible_farm_ids, get_accessible_field, get_current_user
 from app.core.database import get_db
 from app.core.storage import storage_service
+from app.geospatial.tiles import estimate_zoom_from_width, extract_wgs84_bounds, render_raster_tile_png
 from app.models.analysis import NDVIAnalysisResult
 from app.models.farm import AgriculturalField
 from app.models.imagery import SatelliteImageMetadata
@@ -17,6 +18,11 @@ router = APIRouter(prefix="/ndvi", tags=["NDVI Analysis"])
 
 def _ndvi_to_response(db: Session, rec: NDVIAnalysisResult) -> NDVIResultResponse:
     sat_img = db.query(SatelliteImageMetadata).filter(SatelliteImageMetadata.id == rec.satellite_image_id).first()
+    bounds_wgs84 = extract_wgs84_bounds(
+        bounds_list=rec.overlay_bounds_json,
+        bounds_geojson=sat_img.bounds_geojson if sat_img else None,
+    )
+    minz, maxz = estimate_zoom_from_width(sat_img.width_px if sat_img else None, bounds_wgs84)
     return NDVIResultResponse(
         id=rec.id,
         job_id=rec.job_id,
@@ -36,6 +42,9 @@ def _ndvi_to_response(db: Session, rec: NDVIAnalysisResult) -> NDVIResultRespons
         severe_stress_area_ha=rec.severe_stress_area_ha,
         histogram_json=rec.histogram_json,
         overlay_url=f"/api/ndvi/{rec.id}/overlay" if rec.overlay_storage_key else None,
+        tile_url=f"/api/ndvi/{rec.id}/tiles/{{z}}/{{x}}/{{y}}.png" if rec.ndvi_raster_storage_key else None,
+        tile_minzoom=minz,
+        tile_maxzoom=maxz,
         overlay_bounds_json=rec.overlay_bounds_json,
         disclaimer=rec.disclaimer,
         is_demo=rec.is_demo,
@@ -93,6 +102,46 @@ def get_ndvi_overlay_png(
         content=png_bytes,
         media_type="image/png",
         headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@router.get("/{ndvi_id}/tiles/{z}/{x}/{y}.png")
+def get_ndvi_tile(
+    ndvi_id: str,
+    z: int,
+    x: int,
+    y: int,
+    scheme: str = Query(default="xyz", pattern="^(xyz|tms)$"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Serve dynamic Web Mercator XYZ/TMS PNG tiles generated directly from stored NDVI GeoTIFF."""
+    rec = db.query(NDVIAnalysisResult).filter(NDVIAnalysisResult.id == ndvi_id).first()
+    if rec is None or not rec.ndvi_raster_storage_key:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="NDVI raster tiles not available.")
+    get_accessible_field(db, rec.field_id, current_user, write=False)
+    try:
+        png_bytes, has_data = render_raster_tile_png(
+            storage_key=rec.ndvi_raster_storage_key,
+            mode="ndvi",
+            z=z,
+            x=x,
+            y=y,
+            scheme=scheme,
+            bounds_wgs84=extract_wgs84_bounds(bounds_list=rec.overlay_bounds_json),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="NDVI raster object missing from storage.") from exc
+
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "X-Tile-Status": "data" if has_data else "empty",
+        },
     )
 
 

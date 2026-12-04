@@ -13,6 +13,7 @@ function EChartCanvas({
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
+  const initialOptionRef = useRef(option);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -20,7 +21,7 @@ function EChartCanvas({
 
     const instance = echarts.init(el);
     chartRef.current = instance;
-    instance.setOption(option);
+    instance.setOption(initialOptionRef.current);
 
     const observer = new ResizeObserver(() => {
       instance.resize();

@@ -34,6 +34,7 @@ from app.core.rate_limit import client_ip_from_request, rate_limiter
 from app.core.storage import generate_storage_key, storage_service
 from app.geospatial.preprocessing import stack_separate_band_rasters
 from app.geospatial.raster_io import read_raster_bands, render_composite_preview_png
+from app.geospatial.tiles import estimate_zoom_from_width, extract_wgs84_bounds, render_raster_tile_png
 from app.geospatial.validator import summarize_aoi_intersection, validate_geotiff_upload
 from app.models.farm import AgriculturalField
 from app.models.imagery import ImageProcessingJob, SatelliteImageMetadata
@@ -55,6 +56,8 @@ router = APIRouter(prefix="/satellite-images", tags=["Satellite Imagery"])
 
 
 def _image_to_response(img: SatelliteImageMetadata) -> SatelliteImageResponse:
+    bounds_wgs84 = extract_wgs84_bounds(bounds_geojson=img.bounds_geojson)
+    minz, maxz = estimate_zoom_from_width(img.width_px, bounds_wgs84)
     return SatelliteImageResponse(
         id=img.id,
         field_id=img.field_id,
@@ -80,6 +83,10 @@ def _image_to_response(img: SatelliteImageMetadata) -> SatelliteImageResponse:
         bounds_geojson=img.bounds_geojson,
         true_color_preview_url=f"/api/satellite-images/{img.id}/preview?composite=true_color",
         false_color_preview_url=f"/api/satellite-images/{img.id}/preview?composite=false_color",
+        true_color_tile_url=f"/api/satellite-images/{img.id}/tiles/{{z}}/{{x}}/{{y}}.png?composite=true_color",
+        false_color_tile_url=f"/api/satellite-images/{img.id}/tiles/{{z}}/{{x}}/{{y}}.png?composite=false_color",
+        tile_minzoom=minz,
+        tile_maxzoom=maxz,
         upload_status=img.upload_status,
         validation_notes=img.validation_notes,
         is_demo=img.is_demo,
@@ -146,13 +153,26 @@ async def upload_satellite_image(
 
         validated = validate_geotiff_upload(tmp_path, file.filename or "upload.tif")
         band_mapping = dict(validated.band_mapping)
-        if red_band is not None:
-            if red_band > validated.metadata.band_count:
-                raise HTTPException(status_code=400, detail="red_band exceeds raster band count.")
+        if (red_band is None) != (nir_band is None):
+            raise HTTPException(
+                status_code=400,
+                detail="Provide both red_band and nir_band indices together, or omit both to use automatic band detection.",
+            )
+        if red_band is not None and nir_band is not None:
+            if red_band == nir_band:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Red and NIR bands cannot reference the same raster band index.",
+                )
+            if red_band > validated.metadata.band_count or nir_band > validated.metadata.band_count:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Invalid band selection (Red={red_band}, NIR={nir_band}) for raster with "
+                        f"{validated.metadata.band_count} band(s). Valid band indices are 1..{validated.metadata.band_count}."
+                    ),
+                )
             band_mapping["red"] = red_band
-        if nir_band is not None:
-            if nir_band > validated.metadata.band_count:
-                raise HTTPException(status_code=400, detail="nir_band exceeds raster band count.")
             band_mapping["nir"] = nir_band
 
         storage_key = generate_storage_key(f"imagery/{field.id}", validated.extension)
@@ -605,6 +625,46 @@ def get_satellite_image_preview(
         content=png_bytes,
         media_type="image/png",
         headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@router.get("/{image_id}/tiles/{z}/{x}/{y}.png")
+def get_satellite_image_tile(
+    image_id: str,
+    z: int,
+    x: int,
+    y: int,
+    composite: str = Query(default="true_color", pattern="^(true_color|false_color)$"),
+    scheme: str = Query(default="xyz", pattern="^(xyz|tms)$"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Serve dynamic EPSG:3857 Web Mercator XYZ/TMS raster PNG tiles for satellite composites."""
+    img = get_accessible_image(db, image_id, current_user, write=False)
+    try:
+        png_bytes, has_data = render_raster_tile_png(
+            storage_key=img.storage_key,
+            mode="composite",
+            z=z,
+            x=x,
+            y=y,
+            scheme=scheme,
+            band_mapping=img.band_mapping_json or {},
+            composite=composite,
+            bounds_wgs84=extract_wgs84_bounds(bounds_geojson=img.bounds_geojson),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Raster object missing from storage.") from exc
+
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "X-Tile-Status": "data" if has_data else "empty",
+        },
     )
 
 

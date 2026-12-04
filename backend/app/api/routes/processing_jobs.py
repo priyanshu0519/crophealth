@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -76,9 +76,37 @@ def submit_processing_job(
     sat_img = get_accessible_image(db, payload.satellite_image_id, current_user, min_role="analyst")
 
     band_map = sat_img.band_mapping_json or {}
+    if (payload.red_band is None) != (payload.nir_band is None):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide both red_band and nir_band together, or omit both to use the image's mapped bands.",
+        )
+
+    if payload.red_band is not None and payload.nir_band is not None:
+        if payload.red_band == payload.nir_band:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Red and NIR bands cannot reference the same raster band index.",
+            )
+        if payload.red_band > sat_img.band_count or payload.nir_band > sat_img.band_count:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Invalid band selection (Red={payload.red_band}, NIR={payload.nir_band}) for raster "
+                    f"'{sat_img.original_filename}' with {sat_img.band_count} band(s). "
+                    f"Valid band indices are 1..{sat_img.band_count}. "
+                    "For 3-band RGB imagery without NIR, omit manual Red/NIR overrides or upload a 4-band / separate Red+NIR GeoTIFF."
+                ),
+            )
+        selected_red = payload.red_band
+        selected_nir = payload.nir_band
+    else:
+        selected_red = band_map.get("red")
+        selected_nir = band_map.get("nir")
+
     config = {
-        "red_band": payload.red_band if payload.red_band is not None else band_map.get("red"),
-        "nir_band": payload.nir_band if payload.nir_band is not None else band_map.get("nir"),
+        "red_band": selected_red,
+        "nir_band": selected_nir,
         "green_band": payload.green_band if payload.green_band is not None else band_map.get("green"),
         "blue_band": payload.blue_band if payload.blue_band is not None else band_map.get("blue"),
         "ndvi_stress_threshold": payload.ndvi_stress_threshold,

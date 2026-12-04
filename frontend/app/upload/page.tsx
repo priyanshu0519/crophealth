@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { CheckCircle2, Cloud, FileCode2, Play, Satellite, Search, UploadCloud } from "lucide-react";
 import { AppShell } from "@/components/layout/AppShell";
@@ -50,9 +50,14 @@ export default function UploadPage() {
   const [acqDate, setAcqDate] = useState(new Date().toISOString().slice(0, 10));
   const [sensor, setSensor] = useState("Sentinel-2 L2A");
   const [cloudCover, setCloudCover] = useState("5");
-  const [redBand, setRedBand] = useState("3");
-  const [nirBand, setNirBand] = useState("4");
+  const [bandPreset, setBandPreset] = useState<"auto" | "s2_4band" | "cir_3band" | "two_band" | "rgb_only">("auto");
+  const [redBand, setRedBand] = useState("");
+  const [nirBand, setNirBand] = useState("");
   const [stressThreshold, setStressThreshold] = useState("0.35");
+
+  // Per-observation job band override initialized strictly from uploadedImage.band_mapping_json
+  const [jobRedBand, setJobRedBand] = useState("");
+  const [jobNirBand, setJobNirBand] = useState("");
 
   // Path B2: Separate Red & NIR GeoTIFFs
   const [redFile, setRedFile] = useState<File | null>(null);
@@ -68,21 +73,48 @@ export default function UploadPage() {
   const [activeJob, setActiveJob] = useState<ProcessingJob | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadWorkspace = async () => {
+  const loadWorkspace = useCallback(async () => {
     const [f, imgs] = await Promise.all([
       apiRequest<AgriculturalField[]>("/fields"),
       apiRequest<SatelliteImage[]>("/satellite-images"),
     ]);
     setFields(f);
     setImages(imgs);
-    if (!selectedFieldId && f.length > 0) {
-      setSelectedFieldId(f[0].id);
-    }
-  };
+    setSelectedFieldId((prev) => prev || (f.length > 0 ? f[0].id : ""));
+  }, []);
 
   useEffect(() => {
     loadWorkspace().catch(() => {});
-  }, []);
+  }, [loadWorkspace]);
+
+  useEffect(() => {
+    if (!uploadedImage) {
+      setJobRedBand("");
+      setJobNirBand("");
+      return;
+    }
+    const r = uploadedImage.band_mapping_json?.red;
+    const n = uploadedImage.band_mapping_json?.nir;
+    setJobRedBand(r != null ? String(r) : "");
+    setJobNirBand(n != null ? String(n) : "");
+  }, [uploadedImage]);
+
+  const applyBandPreset = (preset: "auto" | "s2_4band" | "cir_3band" | "two_band" | "rgb_only") => {
+    setBandPreset(preset);
+    if (preset === "auto" || preset === "rgb_only") {
+      setRedBand("");
+      setNirBand("");
+    } else if (preset === "s2_4band") {
+      setRedBand("3");
+      setNirBand("4");
+    } else if (preset === "cir_3band") {
+      setRedBand("1");
+      setNirBand("3");
+    } else if (preset === "two_band") {
+      setRedBand("1");
+      setNirBand("2");
+    }
+  };
 
   useEffect(() => {
     if (!activeJob || activeJob.status === "completed" || activeJob.status === "failed") return;
@@ -181,6 +213,15 @@ export default function UploadPage() {
       setError("Select a target field and a GeoTIFF raster file.");
       return;
     }
+    if ((redBand.trim() === "") !== (nirBand.trim() === "")) {
+      setError("Specify both Red and NIR band indices together, or leave both blank for automatic band detection.");
+      return;
+    }
+    if (redBand.trim() !== "" && redBand.trim() === nirBand.trim()) {
+      setError("Red Band and NIR Band cannot use the same band index.");
+      return;
+    }
+
     setError(null);
     setUploading(true);
     setUploadPct(0);
@@ -194,8 +235,10 @@ export default function UploadPage() {
       form.append("acquisition_date", acqDate);
       form.append("source_sensor", sensor);
       if (cloudCover !== "") form.append("cloud_cover_pct", cloudCover);
-      if (redBand !== "") form.append("red_band", redBand);
-      if (nirBand !== "") form.append("nir_band", nirBand);
+      if (redBand.trim() !== "" && nirBand.trim() !== "") {
+        form.append("red_band", redBand.trim());
+        form.append("nir_band", nirBand.trim());
+      }
       form.append("auto_process", "false");
 
       const created = (await uploadSatelliteWithProgress(form, setUploadPct)) as SatelliteImage;
@@ -256,15 +299,48 @@ export default function UploadPage() {
     }
   };
 
-  const handleRunAnalysis = async (imageId: string) => {
+  const handleRunAnalysis = async (targetImage: SatelliteImage, useJobOverrides: boolean) => {
     setError(null);
+    const rawRed = useJobOverrides
+      ? jobRedBand.trim()
+      : targetImage.band_mapping_json?.red != null
+        ? String(targetImage.band_mapping_json.red)
+        : "";
+    const rawNir = useJobOverrides
+      ? jobNirBand.trim()
+      : targetImage.band_mapping_json?.nir != null
+        ? String(targetImage.band_mapping_json.nir)
+        : "";
+
+    if ((rawRed === "") !== (rawNir === "")) {
+      setError("Specify both Red and NIR bands, or leave both blank for RGB/auto handling.");
+      return;
+    }
+
+    const rNum = rawRed !== "" ? Number(rawRed) : null;
+    const nNum = rawNir !== "" ? Number(rawNir) : null;
+
+    if (rNum !== null && nNum !== null) {
+      if (rNum === nNum) {
+        setError("Red and NIR band numbers must be different.");
+        return;
+      }
+      if (rNum < 1 || rNum > targetImage.band_count || nNum < 1 || nNum > targetImage.band_count) {
+        setError(
+          `Invalid band selection (Red=${rNum}, NIR=${nNum}) for raster with ${targetImage.band_count} band(s). ` +
+            `Choose values within 1..${targetImage.band_count}, or clear both fields if NIR is absent.`
+        );
+        return;
+      }
+    }
+
     try {
       const job = await apiRequest<ProcessingJob>("/processing-jobs", {
         method: "POST",
         body: JSON.stringify({
-          satellite_image_id: imageId,
-          red_band: redBand ? Number(redBand) : null,
-          nir_band: nirBand ? Number(nirBand) : null,
+          satellite_image_id: targetImage.id,
+          red_band: rNum,
+          nir_band: nNum,
           ndvi_stress_threshold: Number(stressThreshold) || 0.35,
           min_component_pixels: 16,
           run_segmentation: true,
@@ -428,7 +504,7 @@ export default function UploadPage() {
                     </label>
                   </div>
 
-                  <div className="grid gap-3 sm:grid-cols-4">
+                  <div className="grid gap-3 sm:grid-cols-3">
                     <div className="space-y-1">
                       <Label htmlFor="acqDate">Acq. Date</Label>
                       <Input id="acqDate" type="date" value={acqDate} onChange={(e) => setAcqDate(e.target.value)} required />
@@ -438,12 +514,68 @@ export default function UploadPage() {
                       <Input id="sensor" value={sensor} onChange={(e) => setSensor(e.target.value)} />
                     </div>
                     <div className="space-y-1">
+                      <Label htmlFor="cloudCoverInput">Cloud Cover %</Label>
+                      <Input
+                        id="cloudCoverInput"
+                        type="number"
+                        min={0}
+                        max={100}
+                        step={0.5}
+                        value={cloudCover}
+                        onChange={(e) => setCloudCover(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-4">
+                    <div className="space-y-1 sm:col-span-2">
+                      <Label htmlFor="bandPreset">Band Mapping Preset</Label>
+                      <select
+                        id="bandPreset"
+                        className="flex h-10 w-full rounded-lg border border-input bg-white px-3 text-xs"
+                        value={bandPreset}
+                        onChange={(e) =>
+                          applyBandPreset(
+                            e.target.value as "auto" | "s2_4band" | "cir_3band" | "two_band" | "rgb_only"
+                          )
+                        }
+                      >
+                        <option value="auto">Auto-detect from GeoTIFF header</option>
+                        <option value="s2_4band">4+ Band MSI (Red=3, NIR=4)</option>
+                        <option value="cir_3band">3-Band CIR / False Color (Red=1, NIR=3)</option>
+                        <option value="two_band">2-Band Stack (Red=1, NIR=2)</option>
+                        <option value="rgb_only">3-Band RGB Visual Only (No NIR)</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1">
                       <Label htmlFor="redBand">Red Band #</Label>
-                      <Input id="redBand" type="number" min={1} max={16} value={redBand} onChange={(e) => setRedBand(e.target.value)} />
+                      <Input
+                        id="redBand"
+                        type="number"
+                        min={1}
+                        max={16}
+                        placeholder="Auto"
+                        value={redBand}
+                        onChange={(e) => {
+                          setBandPreset("auto");
+                          setRedBand(e.target.value);
+                        }}
+                      />
                     </div>
                     <div className="space-y-1">
                       <Label htmlFor="nirBand">NIR Band #</Label>
-                      <Input id="nirBand" type="number" min={1} max={16} value={nirBand} onChange={(e) => setNirBand(e.target.value)} />
+                      <Input
+                        id="nirBand"
+                        type="number"
+                        min={1}
+                        max={16}
+                        placeholder="Auto"
+                        value={nirBand}
+                        onChange={(e) => {
+                          setBandPreset("auto");
+                          setNirBand(e.target.value);
+                        }}
+                      />
                     </div>
                   </div>
 
@@ -567,9 +699,49 @@ export default function UploadPage() {
                   />
                 </div>
                 {!activeJob && (
-                  <Button className="w-full" onClick={() => handleRunAnalysis(uploadedImage.id)}>
-                    <Play className="h-4 w-4" /> Submit NDVI &amp; U-Net Analysis Job
-                  </Button>
+                  <div className="space-y-2.5 rounded-lg border border-border bg-white p-3">
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="space-y-1">
+                        <Label className="text-[11px]">Red Band (1..{uploadedImage.band_count})</Label>
+                        <Input
+                          type="number"
+                          min={1}
+                          max={uploadedImage.band_count}
+                          placeholder="None"
+                          value={jobRedBand}
+                          onChange={(e) => setJobRedBand(e.target.value)}
+                          className="h-8 text-xs"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-[11px]">NIR Band (1..{uploadedImage.band_count})</Label>
+                        <Input
+                          type="number"
+                          min={1}
+                          max={uploadedImage.band_count}
+                          placeholder="None"
+                          value={jobNirBand}
+                          onChange={(e) => setJobNirBand(e.target.value)}
+                          className="h-8 text-xs"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-[11px]">NDVI Stress &lt;</Label>
+                        <Input
+                          type="number"
+                          min={-0.5}
+                          max={0.9}
+                          step={0.05}
+                          value={stressThreshold}
+                          onChange={(e) => setStressThreshold(e.target.value)}
+                          className="h-8 text-xs"
+                        />
+                      </div>
+                    </div>
+                    <Button className="w-full" onClick={() => handleRunAnalysis(uploadedImage, true)}>
+                      <Play className="h-4 w-4" /> Submit NDVI &amp; U-Net Analysis Job
+                    </Button>
+                  </div>
                 )}
               </CardContent>
             </Card>
@@ -630,7 +802,7 @@ export default function UploadPage() {
                         {img.acquisition_date} • {img.band_count} bands • {img.acquisition_mode || "manual"}
                       </p>
                     </div>
-                    <Button size="sm" variant="outline" onClick={() => handleRunAnalysis(img.id)}>
+                    <Button size="sm" variant="outline" onClick={() => handleRunAnalysis(img, false)}>
                       Analyze
                     </Button>
                   </div>

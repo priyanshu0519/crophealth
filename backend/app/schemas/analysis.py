@@ -33,6 +33,10 @@ class SatelliteImageResponse(BaseModel):
     bounds_geojson: dict[str, Any] | None
     true_color_preview_url: str | None = None
     false_color_preview_url: str | None = None
+    true_color_tile_url: str | None = None
+    false_color_tile_url: str | None = None
+    tile_minzoom: int = 0
+    tile_maxzoom: int = 16
     upload_status: str
     validation_notes: str | None
     is_demo: bool
@@ -88,6 +92,9 @@ class NDVIResultResponse(BaseModel):
     severe_stress_area_ha: float
     histogram_json: list[dict[str, Any]]
     overlay_url: str | None = None
+    tile_url: str | None = None
+    tile_minzoom: int = 0
+    tile_maxzoom: int = 16
     overlay_bounds_json: list[float] | None = None
     disclaimer: str
     is_demo: bool
@@ -111,6 +118,9 @@ class SegmentationResultResponse(BaseModel):
     affected_pct: float
     mean_confidence: float | None
     overlay_url: str | None = None
+    tile_url: str | None = None
+    tile_minzoom: int = 0
+    tile_maxzoom: int = 16
     overlay_bounds_json: list[float] | None = None
     affected_regions_geojson: dict[str, Any] | None
     class_breakdown_json: dict[str, Any]
