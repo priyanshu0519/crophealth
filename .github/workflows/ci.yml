@@ -1,0 +1,52 @@
+name: CropSight CI & Security Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-qa-security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install system geospatial deps & Python requirements
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libgdal-dev gdal-bin
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+      - name: Ruff static lint
+        run: ruff check backend ml_models
+      - name: Bandit SAST scan
+        run: bandit -r backend/app ml_models -ll
+      - name: Dependency audit (pip-audit)
+        run: pip-audit -r backend/requirements.txt
+      - name: Pytest geospatial, ML & security suite
+        run: pytest backend/tests -v
+
+  frontend-qa-security:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install npm dependencies
+        run: npm ci
+      - name: TypeScript strict check
+        run: npm run typecheck
+      - name: ESLint check
+        run: npm run lint
+      - name: Vitest UI tests
+        run: npm test
+      - name: Production build check
+        run: npm run build
+      - name: npm dependency audit
+        run: npm audit --audit-level=high

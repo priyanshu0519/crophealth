@@ -1,0 +1,35 @@
+@import "maplibre-gl/dist/maplibre-gl.css";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --background: 45 25% 97%;
+  --foreground: 152 38% 10%;
+  --card: 0 0% 100%;
+  --card-foreground: 152 38% 10%;
+  --primary: 154 46% 18%;
+  --primary-foreground: 45 30% 97%;
+  --secondary: 40 24% 92%;
+  --secondary-foreground: 152 38% 14%;
+  --muted: 145 14% 93%;
+  --muted-foreground: 152 14% 40%;
+  --accent: 152 36% 90%;
+  --accent-foreground: 154 46% 16%;
+  --destructive: 0 72% 48%;
+  --destructive-foreground: 0 0% 98%;
+  --border: 148 16% 85%;
+  --input: 148 16% 85%;
+  --ring: 154 46% 24%;
+  --radius: 0.65rem;
+}
+
+body {
+  background-color: hsl(var(--background));
+  color: hsl(var(--foreground));
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+.maplibregl-ctrl-attrib {
+  font-size: 10px !important;
+}
